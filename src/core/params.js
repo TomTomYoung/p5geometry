@@ -69,13 +69,13 @@ function evaluateKeyframes(param, t) {
     const first = keyframes[0];
     const last = keyframes[keyframes.length - 1];
     if (t <= first.t) {
-        return extrapolation === 'repeat' ? valueAtRepeatedTime(keyframes, t) : first.value;
+        return extrapolation === 'repeat' ? valueAtRepeatedTime(keyframes, t, interpolation) : first.value;
     }
     if (t >= last.t) {
-        return extrapolation === 'repeat' ? valueAtRepeatedTime(keyframes, t) : last.value;
+        return extrapolation === 'repeat' ? valueAtRepeatedTime(keyframes, t, interpolation) : last.value;
     }
     let i = 0;
-    while (i < keyframes.length - 1 && keyframes[i + 1].t < t) {
+    while (i < keyframes.length - 1 && keyframes[i + 1].t <= t) {
         i += 1;
     }
     const k0 = keyframes[i];
@@ -96,13 +96,13 @@ function evaluateKeyframes(param, t) {
  * @param {number} t
  * @returns {T}
  */
-function valueAtRepeatedTime(keyframes, t) {
+function valueAtRepeatedTime(keyframes, t, interpolation) {
     const first = keyframes[0];
     const last = keyframes[keyframes.length - 1];
     const duration = last.t - first.t;
     if (duration === 0) return first.value;
     let wrapped = ((t - first.t) % duration + duration) % duration + first.t;
-    return evaluateKeyframes({ type: 'keyframes', keyframes, extrapolation: 'clamp' }, wrapped);
+    return evaluateKeyframes({ type: 'keyframes', keyframes, interpolation, extrapolation: 'clamp' }, wrapped);
 }
 
 /**
