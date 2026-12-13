@@ -52,11 +52,13 @@ export class App {
   }
 
   pause() {
+    cancelAnimationFrame(this.frameRequest);
     this.scene.timeline.isPlaying = false;
     console.log('Playback Paused');
   }
 
   resetTimeline() {
+    cancelAnimationFrame(this.frameRequest);
     this.scene.timeline.isPlaying = false; // Stop first
     this.scene.timeline.t = 0;
     this.restoreInitialState();
@@ -102,7 +104,7 @@ export class App {
       this.updateState();
 
       this.p5.redraw();
-      requestAnimationFrame(this.renderLoop);
+      this.frameRequest = requestAnimationFrame(this.renderLoop);
     }
   }
 
@@ -175,10 +177,11 @@ export class App {
     const hitId = findHitObject(result.objects, { x: worldX, y: worldY });
 
     if (hitId) {
-      this.setSelectedId(hitId);
+      const sourceId = result.objects.find(o=>o.objectId===hitId)?.sourceId ?? hitId;
+      this.setSelectedId(sourceId);
       console.log('Selected:', hitId);
       // Open Property Panel for Editing
-      const editData = this.openEditPanel(hitId);
+      const editData = this.openEditPanel(sourceId);
       if (editData) {
         return { id: hitId, ...editData };
       }
@@ -303,6 +306,7 @@ export class App {
   // Interaction State
   openCreationPanel(type) {
     this.pendingType = type;
+    if (['style','physics','transform'].includes(type)) return this.getDefaultParams(type);
     if (type === 'circle') return this.getDefaultParams('circle');
     if (type === 'rect') return this.getDefaultParams('rect');
     if (type === 'line') return this.getDefaultParams('line');

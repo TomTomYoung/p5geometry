@@ -44,10 +44,6 @@ export function evaluateScene(scene, t, overrideConfig) {
     return { objects: mergedObjects, warnings, config };
 }
 
-// ... COPY ALL HELPERS FROM SCENE.JS (resolveAssets, applyRelations, expandGenerators, evaluateObjects, etc) ...
-// Since I cannot "Copy" via tool, I must reproduce them or use replace.
-// I'll assume I have to write them out. I have the content from previous view.
-
 function resolveAssets(assets, warnings) {
     const map = {};
     for (const asset of assets) {
@@ -84,7 +80,9 @@ function applyRelations(objects, relations, t, warnings) {
 }
 
 function expandGenerators(generators, baseObjects, t, warnings) {
-    const objects = [...baseObjects];
+    // Relations operate on this frame only. Never feed a previous frame's
+    // composed matrix or resolved references back into the input.
+    const objects = baseObjects.map(obj => ({ ...obj }));
     const byId = new Map(objects.map((o) => [o.id, o]));
     for (const generator of generators) {
         switch (generator.type) {
@@ -159,7 +157,8 @@ function expandGridGenerator(generator, byId, objects, t, warnings) {
 }
 
 function expandRadialGenerator(generator, byId, objects, t, warnings) {
-    if (!generator.params || typeof generator.params.count !== 'number' || typeof generator.params.radius !== 'number') {
+    if (!Number.isSafeInteger(generator.params?.count) || generator.params.count < 1 ||
+        !Number.isFinite(generator.params.radius)) {
         warnings.push(`RadialGenerator ${generator.id} missing count or radius`);
         return;
     }
@@ -171,8 +170,11 @@ function expandRadialGenerator(generator, byId, objects, t, warnings) {
     }
     const { count, radius, angleRange, center = { x: 0, y: 0 } } = generator.params;
     const baseMatrix = evaluateTransform(source.transform, t);
+    const cell = generator.params.cellTransform ? evaluateTransform(generator.params.cellTransform, t) : mat3Identity();
     const [start, end] = angleRange || [0, Math.PI * 2];
-    const step = count > 1 ? (end - start) / (count - 1) : 0;
+    // Full revolutions exclude the duplicate endpoint. Partial arcs retain both ends.
+    const closed = Math.abs(Math.abs(end - start) - 2 * Math.PI) < 1e-9;
+    const step = count > 1 ? (end - start) / (closed ? count : count - 1) : 0;
     for (let i = 0; i < count; i += 1) {
         const angle = start + step * i;
         const translate = {
@@ -182,7 +184,8 @@ function expandRadialGenerator(generator, byId, objects, t, warnings) {
             },
         };
         const instMat = evaluateTransform(translate, t);
-        const composed = mat3Multiply(baseMatrix, instMat);
+        const local = generator.params.orient ? mat3Multiply(instMat, mat3Rotate(angle)) : instMat;
+        const composed = mat3Multiply(baseMatrix, mat3Multiply(local, cell));
         const clone = cloneObject(source, `${source.id}__radial_${generator.id}_${i}`);
         clone.transform = { matrix: { type: 'constant', value: composed } };
         clone.generatedBy = generator.id;
@@ -192,9 +195,7 @@ function expandRadialGenerator(generator, byId, objects, t, warnings) {
 }
 
 function cloneObject(object, newId) {
-    const clone = JSON.parse(JSON.stringify(object));
-    clone.id = newId;
-    return clone;
+    return { ...object, id: newId, templateOnly: false, sourceId: object.sourceId ?? object.id };
 }
 
 function handleAttachRelation(relation, byId, t, warnings) {
@@ -395,35 +396,30 @@ function evaluateObjects(objects, t, assets, warnings, globalStyles) {
     evaluatedMap.set('time', { t: t, value: t });
 
     for (const obj of objects) {
-        if (obj.visibility === false) continue;
+        if (obj.visibility === false || obj.templateOnly) continue;
         const style = globalStyles ? resolveStyle(obj, globalStyles) : obj.style;
-        const resolvedGeo = resolveObjectParams(obj.geometry, evaluatedMap);
+        const resolvedGeo = resolveObjectParams(obj.geometry || {}, evaluatedMap);
         const transform = obj.transform ? { ...obj.transform } : undefined;
         if (transform && transform.translate && transform.translate.type === 'constant') {
             const tx = resolveParam(transform.translate.value.x, evaluatedMap);
             const ty = resolveParam(transform.translate.value.y, evaluatedMap);
-            transform.translate.value = { x: tx, y: ty };
+            transform.translate = { ...transform.translate, value: { x: tx, y: ty } };
         }
 
         if (obj.kind === 'primitive') {
             const evalGeo = evaluatePrimitiveGeometry(resolvedGeo, transform, t);
-            const evalObj = { objectId: obj.id, geometry: evalGeo, style: style };
+            const evalObj = { objectId: obj.id, sourceId: obj.sourceId ?? obj.id, geometry: evalGeo, style };
             evaluated.push(evalObj);
             evaluatedMap.set(obj.id, evalObj);
 
         } else if (obj.kind === 'text') {
-            // Placeholder text evaluation
-            const asset = assets[obj.geometry.fontAssetId]; // Using resolved assets
-            const evalGeo = evaluatePrimitiveGeometry({ type: 'rect', width: 50, height: 20 }, transform, t); // Simplification 
-            // Re-using logic from original file roughly:
-            const text = resolveParam(obj.geometry.text, evaluatedMap) || 'text';
-            const size = resolveParam(obj.geometry.size, evaluatedMap) || 16;
-            evalGeo.type = 'text'; // Mark type
-            // Attach text props for renderer
-            evalGeo.text = text;
-            evalGeo.size = size;
+            const text = String(resolvedGeo.text ?? resolvedGeo.char ?? '');
+            const size = resolvedGeo.size ?? 16;
+            const width = size * Array.from(text).reduce((n,ch) => n + (ch.codePointAt(0) > 255 ? 1 : 0.6), 0);
+            const evalGeo = evaluatePrimitiveGeometry({ type: 'rect', width, height: size }, transform, t);
+            Object.assign(evalGeo, { type:'text', text, size });
 
-            const evalObj = { objectId: obj.id, geometry: evalGeo, style: style };
+            const evalObj = { objectId: obj.id, sourceId: obj.sourceId ?? obj.id, geometry: evalGeo, style };
             evaluated.push(evalObj);
             evaluatedMap.set(obj.id, evalObj);
 
@@ -431,13 +427,13 @@ function evaluateObjects(objects, t, assets, warnings, globalStyles) {
             const input = resolveParam(obj.params.input, evaluatedMap) || 0;
             let result = 0;
             if (obj.type === 'sin') {
-                const freq = resolveParam(obj.params.freq, evaluatedMap) || 1;
-                const amp = resolveParam(obj.params.amp, evaluatedMap) || 1;
+                const freq = resolveParam(obj.params.freq, evaluatedMap) ?? 1;
+                const amp = resolveParam(obj.params.amp, evaluatedMap) ?? 1;
                 const phase = resolveParam(obj.params.phase, evaluatedMap) || 0;
                 result = Math.sin(input * freq + phase) * amp;
             } else if (obj.type === 'cos') {
-                const freq = resolveParam(obj.params.freq, evaluatedMap) || 1;
-                const amp = resolveParam(obj.params.amp, evaluatedMap) || 1;
+                const freq = resolveParam(obj.params.freq, evaluatedMap) ?? 1;
+                const amp = resolveParam(obj.params.amp, evaluatedMap) ?? 1;
                 const phase = resolveParam(obj.params.phase, evaluatedMap) || 0;
                 result = Math.cos(input * freq + phase) * amp;
             }
@@ -556,39 +552,25 @@ function evaluateMorphOperator(op, inputs, erode) {
     return { type: 'raster', raster: { width, height, pixels: out, channel: input.raster.channel } };
 }
 
-export function findHitObject(objects, point) {
+export function findHitObject(objects, point, tolerance = 5) {
     for (let i = objects.length - 1; i >= 0; i--) {
-        const obj = objects[i];
-        if (!obj.geometry) continue;
-        if (pointInsideGeometry(point, obj.geometry)) {
-            return obj.objectId;
+        const { geometry, style, objectId } = objects[i];
+        if (!geometry?.points?.length) continue;
+        const points = geometry.points;
+        const closed = !['line', 'polyline', 'point'].includes(geometry.type);
+        if (closed && (geometry.type === 'text' || style?.fillEnabled !== false) &&
+            isPointInPolygon(point, points)) return objectId;
+        const threshold = tolerance + (style?.strokeWidth ?? style?.strokeWeight ?? 0) / 2;
+        const segments = closed ? points.length : Math.max(1, points.length - 1);
+        for (let j = 0; j < segments; j++) {
+            const a = points[j], b = points[(j + 1) % points.length];
+            const dx = b.x - a.x, dy = b.y - a.y;
+            const length2 = dx * dx + dy * dy;
+            const t = length2 ? Math.min(1, Math.max(0, ((point.x-a.x)*dx + (point.y-a.y)*dy) / length2)) : 0;
+            if (Math.hypot(point.x-a.x-t*dx, point.y-a.y-t*dy) <= threshold) return objectId;
         }
     }
     return null;
-}
-
-function pointInsideGeometry(point, geometry) {
-    switch (geometry.type) {
-        case 'circle':
-            if (geometry.points) return isPointInPolygon(point, geometry.points);
-            return false;
-        case 'rect':
-        case 'polygon':
-        case 'polyline':
-        case 'line':
-            return isPointInPolygon(point, geometry.points);
-        case 'text':
-            // Text bounds check?
-            if (geometry.bounds) {
-                return point.x >= geometry.bounds.min.x && point.x <= geometry.bounds.max.x &&
-                    point.y >= geometry.bounds.min.y && point.y <= geometry.bounds.max.y;
-            }
-            return false;
-        case 'point':
-            return Math.abs(point.x) < 5 && Math.abs(point.y) < 5;
-        default:
-            return false;
-    }
 }
 
 function isPointInPolygon(point, polygon) {
@@ -598,7 +580,7 @@ function isPointInPolygon(point, polygon) {
         const yi = polygon[i].y;
         const xj = polygon[j].x;
         const yj = polygon[j].y;
-        const intersect = yi > point.y !== yj > point.y && point.x < ((xj - xi) * (point.y - yi)) / (yj - yi + 1e-6) + xi;
+        const intersect = yi > point.y !== yj > point.y && point.x < ((xj - xi) * (point.y - yi)) / (yj - yi) + xi;
         if (intersect) inside = !inside;
     }
     return inside;
